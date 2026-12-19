@@ -1,0 +1,2 @@
+"A:\Kursovoy Project\CustomGit\Project\vcpkg\installed\x64-windows\tools\protobuf\protoc.exe" -I "A:\Kursovoy Project\CustomGit\Project\Client" --cpp_out="A:\Kursovoy Project\CustomGit\Project\Client" "A:\Kursovoy Project\CustomGit\Project\Client\protocol.proto"
+"A:\Kursovoy Project\CustomGit\Project\vcpkg\installed\x64-windows\tools\protobuf\protoc.exe" -I "A:\Kursovoy Project\CustomGit\Project\Server" --cpp_out="A:\Kursovoy Project\CustomGit\Project\Server" "A:\Kursovoy Project\CustomGit\Project\Server\protocol.proto"

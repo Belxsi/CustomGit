@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package demo;
+
+message DataBlock {
+  map<string, bytes> params = 1;
+  bool error = 2;
+}
+
+message Result {
+  bytes message = 1;
+  bool error = 2;
+  bool quit = 3;
+  bytes payload = 4;  // Файлы при clone и rollback.
+}

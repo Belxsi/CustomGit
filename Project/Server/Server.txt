@@ -1,0 +1,1302 @@
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Server\Server.cpp
+============================================================
+﻿#include "Server.h"
+
+#include <iostream>
+
+#include "Logger.h"
+#include "Transmitter.h"
+// Windows.h строго после winsock2.h (он подключается в Transmitter.h).
+#include <windows.h>
+
+void Server::headLoop() {
+  printBanner();
+
+  Transmitter transmitter;
+  const Result result = transmitter.Init(8080);
+  if (result.error) return;  // Причина уже записана в лог.
+
+  transmitter.Listener();
+}
+
+void Server::printBanner() {
+  std::cout << "...Сервер CustomGit...\n"
+            << "----------------------------------------\n";
+}
+
+int main() {
+  SetConsoleCP(CP_UTF8);
+  SetConsoleOutputCP(CP_UTF8);
+  logger::Init("server.log");
+  logger::EnableEventLog("CustomGitServer");
+
+  Server::headLoop();
+
+  WSACleanup();
+  return 0;
+}
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Server\ServerHandler.cpp
+============================================================
+﻿#include "ServerHandler.h"
+
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "Logger.h"
+
+using json = nlohmann::json;
+
+namespace {
+
+const std::string DB_FILE = "server_db.json";
+
+const std::string base64_chars =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+std::string base64_encode(const std::string& in) {
+  std::string out;
+  int val = 0, valb = -6;
+  for (unsigned char c : in) {
+    val = (val << 8) + c;
+    valb += 8;
+    while (valb >= 0) {
+      out.push_back(base64_chars[(val >> valb) & 0x3F]);
+      valb -= 6;
+    }
+  }
+  if (valb > -6) out.push_back(base64_chars[((val << 8) >> (valb + 8)) & 0x3F]);
+  while (out.size() % 4) out.push_back('=');
+  return out;
+}
+
+std::string base64_decode(const std::string& in) {
+  std::string out;
+  std::vector<int> T(256, -1);
+  for (int i = 0; i < 64; i++) T[base64_chars[i]] = i;
+  int val = 0, valb = -8;
+  for (unsigned char c : in) {
+    if (T[c] == -1) break;
+    val = (val << 6) + T[c];
+    valb += 6;
+    if (valb >= 0) {
+      out.push_back(char((val >> valb) & 0xFF));
+      valb -= 8;
+    }
+  }
+  return out;
+}
+
+// Отсутствующая база - это пустая база. Поврежденную не трогаем, иначе
+// следующее сохранение затрет все репозитории.
+json loadDB() {
+  if (!std::filesystem::exists(DB_FILE)) return json::object();
+  std::ifstream file(DB_FILE);
+  json j = json::parse(file, nullptr, false);
+  if (!file.is_open() || j.is_discarded()) {
+    throw std::runtime_error("База " + DB_FILE + " повреждена или недоступна");
+  }
+  return j;
+}
+
+void saveDB(const json& j) {
+  std::ofstream file(DB_FILE);
+  file << j.dump(4);
+  file.close();
+  if (!file) throw std::runtime_error("Не удалось сохранить " + DB_FILE);
+}
+
+Result Fail(const std::string& message) { return {message, true, false, ""}; }
+
+Result Ok(const std::string& message, const std::string& payload = "") {
+  return {message, false, false, payload};
+}
+
+bool HasParams(const DataBlock& db, std::initializer_list<const char*> keys) {
+  for (const char* key : keys) {
+    if (!db.m_params.count(key)) {
+      logger::Warning(std::string("В запросе нет параметра ") + key);
+      return false;
+    }
+  }
+  return true;
+}
+
+Result CreateRepo(const DataBlock& db, json& j) {
+  if (!HasParams(db, {"-name"})) return Fail("Не указано имя репозитория");
+  const std::string name = db.m_params.at("-name");
+  if (j["repos"].contains(name)) {
+    return Fail("Репозиторий уже существует!");
+  }
+  j["repos"][name] = {{"history", json::array()}, {"commits", json::object()}};
+  saveDB(j);
+  logger::Info("Создан репозиторий: " + name);
+  return Ok("Репозиторий '" + name + "' успешно создан");
+}
+
+Result ListRepos(json& j) {
+  std::string list = "Список репозиториев:\n";
+  for (const auto& repo : j["repos"].items()) {
+    list += "- " + repo.key() + "\n";
+  }
+  return Ok(list);
+}
+
+Result ListCommits(const DataBlock& db, json& j) {
+  if (!HasParams(db, {"-name"})) return Fail("Не указано имя репозитория");
+  const std::string name = db.m_params.at("-name");
+  if (!j["repos"].contains(name)) return Fail("Репозиторий не найден");
+
+  std::string list = "Коммиты '" + name + "':\n";
+  for (const auto& commit : j["repos"][name]["history"]) {
+    list += "- " + commit.get<std::string>() + "\n";
+  }
+  return Ok(list);
+}
+
+// Общая часть clone и rollback: вернуть содержимое коммита.
+// Для clone параметр -commit необязателен (берется последний).
+Result SendCommit(const DataBlock& db, json& j, bool is_clone) {
+  if (!HasParams(db, {"-name"}) || (!is_clone && !HasParams(db, {"-commit"}))) {
+    return Fail("В запросе не хватает параметров");
+  }
+  const std::string name = db.m_params.at("-name");
+  if (!j["repos"].contains(name)) return Fail("Репозиторий не найден");
+  json& repo = j["repos"][name];
+
+  std::string commit;
+  if (db.m_params.count("-commit")) {
+    commit = db.m_params.at("-commit");
+  } else if (!repo["history"].empty()) {
+    commit = repo["history"].back();
+  }
+  if (commit.empty()) return Fail("Коммиты не найдены");
+  if (!repo["commits"].contains(commit)) return Fail("Коммит не найден");
+
+  const std::string payload =
+      base64_decode(repo["commits"][commit].get<std::string>());
+  logger::Info("Отдается коммит, байт: " + std::to_string(payload.size()));
+  return Ok("Получен коммит '" + commit + "'", payload);
+}
+
+Result AddCommit(const DataBlock& db, json& j) {
+  if (!HasParams(db, {"-name", "-commit_name", "-data"})) {
+    return Fail("В запросе не хватает параметров");
+  }
+  const std::string commit = db.m_params.at("-commit_name");
+  const std::string repo_name = db.m_params.at("-name");
+  if (!j["repos"].contains(repo_name)) return Fail("Репозиторий не найден");
+  json& repo = j["repos"][repo_name];
+  if (repo["commits"].contains(commit)) {
+    return Fail("Коммит с таким именем уже есть");
+  }
+
+  const std::string& payload = db.m_params.at("-data");
+  repo["commits"][commit] = base64_encode(payload);
+  repo["history"].push_back(commit);
+  saveDB(j);
+  logger::Info("Коммит " + commit +
+               " записан, байт: " + std::to_string(payload.size()));
+  return Ok("Коммит '" + commit + "' создан");
+}
+
+}  // namespace
+
+Result ServerHandler::ProcessRequest(const DataBlock& db) {
+  const auto it = db.m_params.find("/");
+  if (it == db.m_params.end()) return Fail("Ошибка: нет команды");
+  const std::string command = it->second;
+
+  try {
+    // Очистка не читает базу, чтобы работать и с поврежденной.
+    if (command == "wipe_all") {
+      std::filesystem::remove(DB_FILE);
+      logger::Warning("База данных удалена");
+      return Ok("База данных сервера очищена");
+    }
+
+    json j = loadDB();
+    if (command == "repos") return CreateRepo(db, j);
+    if (command == "replist") return ListRepos(j);
+    if (command == "comlist") return ListCommits(db, j);
+    if (command == "clone") return SendCommit(db, j, true);
+    if (command == "rollback") return SendCommit(db, j, false);
+    if (command == "commit") return AddCommit(db, j);
+    return Fail("Неизвестная команда");
+  } catch (const std::exception& e) {
+    logger::Error(std::string("Ошибка работы с базой: ") + e.what());
+    return Fail("Ошибка сервера при работе с базой");
+  }
+}
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Server\Transmitter.cpp
+============================================================
+﻿#include "Transmitter.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+#include <exception>
+#include <string>
+
+#include "Logger.h"
+#include "Network.h"
+#include "Protocol.h"
+#include "ServerHandler.h"
+
+#pragma comment(lib, "ws2_32.lib")
+
+namespace {
+
+Result Fail(const std::string& message) {
+  logger::Error(message + ", код " + std::to_string(WSAGetLastError()));
+  return {message, true};
+}
+
+}  // namespace
+
+Result Transmitter::Init(uint16_t port) {
+  WSADATA wsa;
+  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+    return Fail("WinSock не запустился");
+  }
+
+  srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (srv == INVALID_SOCKET) {
+    const Result result = Fail("Ошибка создания сокета");
+    WSACleanup();
+    return result;
+  }
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = INADDR_ANY;
+  addr.sin_port = htons(port);
+
+  if (bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) ==
+          SOCKET_ERROR ||
+      listen(srv, SOMAXCONN) == SOCKET_ERROR) {
+    const Result result =
+        Fail("Не удалось занять порт " + std::to_string(port));
+    closesocket(srv);
+    srv = INVALID_SOCKET;
+    WSACleanup();
+    return result;
+  }
+
+  logger::Info("Сервер слушает порт " + std::to_string(port));
+  return {"Сервер запущен", false};
+}
+
+void Transmitter::Listener() {
+  while (true) {
+    const SOCKET client = accept(srv, nullptr, nullptr);
+    if (client == INVALID_SOCKET) {
+      const int code = WSAGetLastError();
+      logger::Error("accept: код ошибки " + std::to_string(code));
+      // Слушающий сокет неисправен: повторять бессмысленно.
+      if (code == WSAENOTSOCK || code == WSAEINVAL) return;
+      continue;
+    }
+    logger::Info("Клиент подключен");
+    handleClient(client);
+    logger::Info("Клиент отключен");
+  }
+}
+
+Transmitter::~Transmitter() {
+  if (srv != INVALID_SOCKET) closesocket(srv);
+}
+
+void Transmitter::handleClient(SOCKET clientSocket) {
+  std::string buffer;
+  while (network::RecvFrame(clientSocket, &buffer)) {
+    try {
+      const DataBlock request = Protocol::deserializeDataBlock(buffer);
+      const auto it = request.m_params.find("/");
+      const std::string command =
+          it == request.m_params.end() ? "<нет>" : it->second;
+      logger::Info("Команда: " + command);
+
+      const Result result = ServerHandler::ProcessRequest(request);
+      if (result.error) {
+        logger::Warning("Команда " + command + " отклонена: " + result.message);
+      } else {
+        logger::Info("Команда " + command + " выполнена");
+      }
+
+      if (!network::SendFrame(clientSocket, Protocol::serialize(result))) break;
+    } catch (const std::exception& e) {
+      logger::Error(std::string("Ошибка обработки запроса: ") + e.what());
+      break;
+    }
+  }
+  closesocket(clientSocket);
+}
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Server\protocol.pb.h
+============================================================
+// Generated by the protocol buffer compiler.  DO NOT EDIT!
+// NO CHECKED-IN PROTOBUF GENCODE
+// source: protocol.proto
+// Protobuf C++ Version: 7.36.2
+
+#ifndef protocol_2eproto_2epb_2eh
+#define protocol_2eproto_2epb_2eh
+
+#include <limits>
+#include <string>
+#include <type_traits>
+#include <utility>
+
+// clang-format off
+#include "google/protobuf/runtime_version.h"
+#if PROTOBUF_VERSION != 7036002
+#error "Protobuf C++ gencode is built with an incompatible version of"
+#error "Protobuf C++ headers/runtime. See"
+#error "https://protobuf.dev/support/cross-version-runtime-guarantee/#cpp"
+#endif
+#include "google/protobuf/io/coded_stream.h"
+#include "google/protobuf/arena.h"
+#include "google/protobuf/arenastring.h"
+#include "google/protobuf/generated_message_tctable_decl.h"
+#include "google/protobuf/generated_message_util.h"
+#include "google/protobuf/metadata_lite.h"
+#include "google/protobuf/generated_message_reflection.h"
+#include "google/protobuf/message.h"
+#include "google/protobuf/message_lite.h"
+#include "google/protobuf/repeated_field.h"  // IWYU pragma: export
+#include "google/protobuf/extension_set.h"  // IWYU pragma: export
+#include "google/protobuf/map.h"  // IWYU pragma: export
+#include "google/protobuf/map_type_handler.h"  // IWYU pragma: export
+#include "google/protobuf/map_entry.h"
+#include "google/protobuf/map_field.h"
+#include "google/protobuf/unknown_field_set.h"
+// @@protoc_insertion_point(includes)
+
+// Must be included last.
+#include "google/protobuf/port_def.inc"
+
+#define PROTOBUF_INTERNAL_EXPORT_protocol_2eproto
+
+// Internal implementation detail -- do not use these members.
+struct TableStruct_protocol_2eproto {
+  static const ::uint32_t offsets[];
+};
+extern "C" {
+extern const ::google::protobuf::internal::DescriptorTable descriptor_table_protocol_2eproto;
+}  // extern "C"
+namespace demo {
+class DataBlock;
+struct DataBlockGlobalsTypeInternal;
+#ifndef PROTOBUF_MESSAGE_GLOBALS
+extern DataBlockGlobalsTypeInternal DataBlock_globals_;
+extern const ::google::protobuf::internal::ClassDataFull DataBlock_class_data_;
+#else
+extern const DataBlockGlobalsTypeInternal DataBlock_globals_;
+#endif  // PROTOBUF_MESSAGE_GLOBALS
+class DataBlock_ParamsEntry_DoNotUse;
+struct DataBlock_ParamsEntry_DoNotUseGlobalsTypeInternal;
+#ifndef PROTOBUF_MESSAGE_GLOBALS
+extern DataBlock_ParamsEntry_DoNotUseGlobalsTypeInternal DataBlock_ParamsEntry_DoNotUse_globals_;
+extern const ::google::protobuf::internal::ClassDataFull DataBlock_ParamsEntry_DoNotUse_class_data_;
+#else
+extern const DataBlock_ParamsEntry_DoNotUseGlobalsTypeInternal DataBlock_ParamsEntry_DoNotUse_globals_;
+#endif  // PROTOBUF_MESSAGE_GLOBALS
+class Result;
+struct ResultGlobalsTypeInternal;
+#ifndef PROTOBUF_MESSAGE_GLOBALS
+extern ResultGlobalsTypeInternal Result_globals_;
+extern const ::google::protobuf::internal::ClassDataFull Result_class_data_;
+#else
+extern const ResultGlobalsTypeInternal Result_globals_;
+#endif  // PROTOBUF_MESSAGE_GLOBALS
+}  // namespace demo
+namespace google {
+namespace protobuf {
+}  // namespace protobuf
+}  // namespace google
+
+namespace demo {
+
+// ===================================================================
+
+
+// -------------------------------------------------------------------
+
+class  PROTOBUF_FUTURE_ADD_EARLY_WARN_UNUSED Result final : public ::google::protobuf::Message
+/* @@protoc_insertion_point(class_definition:demo.Result) */ {
+  using Super_ = ::google::protobuf::Message;
+
+ public:
+  inline Result() : Result(nullptr) {}
+  ~Result() PROTOBUF_FINAL;
+
+#if defined(PROTOBUF_CUSTOM_VTABLE)
+  void operator delete(Result* PROTOBUF_NONNULL msg, ::std::destroying_delete_t) {
+    SharedDtor(*msg);
+    ::google::protobuf::internal::SizedDelete(msg, sizeof(Result));
+  }
+#endif
+
+  template <typename = void>
+  explicit constexpr Result(::google::protobuf::internal::ConstantInitialized,
+                           const ::google::protobuf::internal::ClassData* PROTOBUF_NONNULL
+                               class_data);
+
+  inline Result(const Result& from) : Result(nullptr, from) {}
+  inline Result(Result&& from) noexcept : Result(nullptr, ::std::move(from)) {}
+  inline Result& operator=(const Result& from) {
+    CopyFrom(from);
+    return *this;
+  }
+  inline Result& operator=(Result&& from) noexcept {
+    if (this == &from) return *this;
+    if (::google::protobuf::internal::CanMoveWithInternalSwap(GetArena(), from.GetArena())) {
+      InternalSwap(&from);
+    } else {
+      CopyFrom(from);
+    }
+    return *this;
+  }
+
+  [[nodiscard]] inline const ::google::protobuf::UnknownFieldSet& unknown_fields() const
+      ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    return _internal_metadata_.unknown_fields<::google::protobuf::UnknownFieldSet>(::google::protobuf::UnknownFieldSet::default_instance);
+  }
+  [[nodiscard]] inline ::google::protobuf::UnknownFieldSet* PROTOBUF_NONNULL
+  mutable_unknown_fields() ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    return _internal_metadata_.mutable_unknown_fields<::google::protobuf::UnknownFieldSet>();
+  }
+
+  [[nodiscard]] static const ::google::protobuf::Descriptor* PROTOBUF_NONNULL descriptor() {
+    return GetDescriptor();
+  }
+  [[nodiscard]] static const ::google::protobuf::Descriptor* PROTOBUF_NONNULL
+  GetDescriptor() {
+    return default_instance().GetMetadata().descriptor;
+  }
+  [[nodiscard]] static const ::google::protobuf::Reflection* PROTOBUF_NONNULL GetReflection() {
+    return default_instance().GetMetadata().reflection;
+  }
+  [[nodiscard]] static const Result& default_instance() {
+    return *::google::protobuf::internal::MessageGlobalsBase::ToDefaultInstance<Result>(&Result_globals_);
+  }
+  static constexpr int kIndexInFileMessages = 2;
+  friend void swap(Result& a, Result& b) { a.Swap(&b); }
+  inline void Swap(Result* PROTOBUF_NONNULL other) {
+    if (other == this) return;
+    if (::google::protobuf::internal::CanUseInternalSwap(GetArena(), other->GetArena())) {
+      InternalSwap(other);
+    } else {
+      ::google::protobuf::internal::GenericSwap(this, other);
+    }
+  }
+  void UnsafeArenaSwap(Result* PROTOBUF_NONNULL other) {
+    if (other == this) return;
+    ABSL_DCHECK(GetArena() == other->GetArena());
+    InternalSwap(other);
+  }
+
+  // implements Message ----------------------------------------------
+
+  [[nodiscard]] Result* PROTOBUF_NONNULL
+  New(::google::protobuf::Arena* PROTOBUF_NULLABLE arena = nullptr) const {
+    return Super_::DefaultConstruct<Result>(arena);
+  }
+  using Super_::CopyFrom;
+  void CopyFrom(const Result& from);
+  using Super_::MergeFrom;
+  void MergeFrom(const Result& from) { Result::MergeImpl(*this, from); }
+
+  private:
+  static void MergeImpl(::google::protobuf::MessageLite& to_msg,
+                        const ::google::protobuf::MessageLite& from_msg);
+
+  public:
+  [[nodiscard]] bool IsInitialized() const {
+    return true;
+  }
+  ABSL_ATTRIBUTE_REINITIALIZES void Clear() PROTOBUF_FINAL;
+  #if defined(PROTOBUF_CUSTOM_VTABLE)
+  private:
+  [[nodiscard]] static ::size_t ByteSizeLong(const ::google::protobuf::MessageLite& msg);
+  [[nodiscard]] static ::uint8_t* PROTOBUF_NONNULL _InternalSerialize(
+      const ::google::protobuf::MessageLite& msg, ::uint8_t* PROTOBUF_NONNULL target,
+      ::google::protobuf::io::EpsCopyOutputStream* PROTOBUF_NONNULL stream);
+
+  public:
+  [[nodiscard]] ::size_t ByteSizeLong() const { return ByteSizeLong(*this); }
+  [[nodiscard]] ::uint8_t* PROTOBUF_NONNULL _InternalSerialize(
+      ::uint8_t* PROTOBUF_NONNULL target,
+      ::google::protobuf::io::EpsCopyOutputStream* PROTOBUF_NONNULL stream) const {
+    return _InternalSerialize(*this, target, stream);
+  }
+  #else   // PROTOBUF_CUSTOM_VTABLE
+  [[nodiscard]] ::size_t ByteSizeLong() const final;
+  [[nodiscard]] ::uint8_t* PROTOBUF_NONNULL _InternalSerialize(
+      ::uint8_t* PROTOBUF_NONNULL target,
+      ::google::protobuf::io::EpsCopyOutputStream* PROTOBUF_NONNULL stream) const final;
+  #endif  // PROTOBUF_CUSTOM_VTABLE
+  [[nodiscard]] int GetCachedSize() const {
+    return _impl_._cached_size_.Get();
+  }
+
+  private:
+  void SharedCtor(::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
+  static void SharedDtor(MessageLite& self);
+  void InternalSwap(Result* PROTOBUF_NONNULL other);
+ private:
+  static ::absl::string_view FullMessageName() { return "demo.Result"; }
+
+  explicit Result(::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
+  Result(::google::protobuf::Arena* PROTOBUF_NULLABLE arena, const Result& from);
+  Result(
+      ::google::protobuf::Arena* PROTOBUF_NULLABLE arena, Result&& from) noexcept
+      : Result(arena) {
+    *this = ::std::move(from);
+  }
+  const ::google::protobuf::internal::ClassData* PROTOBUF_NONNULL GetClassData() const PROTOBUF_FINAL;
+  static void* PROTOBUF_NONNULL PlacementNew_(
+      const void* PROTOBUF_NONNULL, void* PROTOBUF_NONNULL mem,
+      ::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
+  static constexpr auto InternalNewImpl_();
+
+ public:
+  static constexpr auto InternalGenerateClassData_(
+      const MessageLite& prototype,
+      const ::google::protobuf::internal::TcParseTableBase* PROTOBUF_NULLABLE tc_table = nullptr);
+
+  [[nodiscard]] ::google::protobuf::Metadata GetMetadata() const;
+  // nested types ----------------------------------------------------
+
+  // accessors -------------------------------------------------------
+  enum : int {
+    kMessageFieldNumber = 1,
+    kPayloadFieldNumber = 4,
+    kErrorFieldNumber = 2,
+    kQuitFieldNumber = 3,
+  };
+  // bytes message = 1;
+  void clear_message() ;
+  [[nodiscard]] const ::std::string& message() const;
+  template <typename Arg_ = const ::std::string&, typename... Args_>
+  void set_message(Arg_&& arg, Args_... args);
+  ::std::string* PROTOBUF_NONNULL mutable_message();
+  [[nodiscard]] ::std::string* PROTOBUF_NULLABLE release_message();
+  void set_allocated_message(::std::string* PROTOBUF_NULLABLE value);
+
+  private:
+  const ::std::string& _internal_message() const;
+  PROTOBUF_ALWAYS_INLINE void _internal_set_message(const ::std::string& value);
+  ::std::string* PROTOBUF_NONNULL _internal_mutable_message();
+
+  public:
+  // bytes payload = 4;
+  void clear_payload() ;
+  [[nodiscard]] const ::std::string& payload() const;
+  template <typename Arg_ = const ::std::string&, typename... Args_>
+  void set_payload(Arg_&& arg, Args_... args);
+  ::std::string* PROTOBUF_NONNULL mutable_payload();
+  [[nodiscard]] ::std::string* PROTOBUF_NULLABLE release_payload();
+  void set_allocated_payload(::std::string* PROTOBUF_NULLABLE value);
+
+  private:
+  const ::std::string& _internal_payload() const;
+  PROTOBUF_ALWAYS_INLINE void _internal_set_payload(const ::std::string& value);
+  ::std::string* PROTOBUF_NONNULL _internal_mutable_payload();
+
+  public:
+  // bool error = 2;
+  void clear_error() ;
+  [[nodiscard]] bool error() const;
+  void set_error(bool value);
+
+  private:
+  bool _internal_error() const;
+  void _internal_set_error(bool value);
+
+  public:
+  // bool quit = 3;
+  void clear_quit() ;
+  [[nodiscard]] bool quit() const;
+  void set_quit(bool value);
+
+  private:
+  bool _internal_quit() const;
+  void _internal_set_quit(bool value);
+
+  public:
+  // @@protoc_insertion_point(class_scope:demo.Result)
+ private:
+  class _Internal;
+  using ParseTableT_ =
+      ::google::protobuf::internal::TcParseTable<2, 4,
+                          0, 0,
+                          2>;
+  static constexpr ParseTableT_ InternalGenerateParseTable_(
+      const ::google::protobuf::internal::ClassData* PROTOBUF_NONNULL class_data);
+  friend class ::google::protobuf::internal::TcParser;
+  #ifndef PROTOBUF_MESSAGE_GLOBALS
+  static const ParseTableT_ _table_;
+  #endif
+
+  friend class ::google::protobuf::MessageLite;
+  friend class ::google::protobuf::Arena;
+  friend ::google::protobuf::internal::PrivateAccess;
+  template <typename T>
+  friend class ::google::protobuf::Arena::InternalHelper;
+  using InternalArenaConstructable_ = void;
+  using DestructorSkippable_ = void;
+  struct Impl_ {
+    inline explicit constexpr Impl_(::google::protobuf::internal::InternalVisibility visibility,
+                                    ::google::protobuf::internal::ConstantInitialized) noexcept;
+    inline explicit Impl_(
+        ::google::protobuf::internal::InternalVisibility visibility,
+        ::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
+    inline explicit Impl_(
+        ::google::protobuf::internal::InternalVisibility visibility,
+        ::google::protobuf::Arena* PROTOBUF_NULLABLE arena, const Impl_& from,
+        const Result& from_msg);
+    ::google::protobuf::internal::HasBits<1> _has_bits_;
+    ::google::protobuf::internal::CachedSize _cached_size_;
+    ::google::protobuf::internal::ArenaStringPtr message_;
+    ::google::protobuf::internal::ArenaStringPtr payload_;
+    bool error_;
+    bool quit_;
+    PROTOBUF_TSAN_DECLARE_MEMBER
+  };
+  union { Impl_ _impl_; };
+  friend struct ::TableStruct_protocol_2eproto;
+};
+// -------------------------------------------------------------------
+
+class PROTOBUF_FUTURE_ADD_EARLY_WARN_UNUSED DataBlock_ParamsEntry_DoNotUse final
+    : public ::google::protobuf::internal::MapEntry<::std::string, ::std::string,
+                             ::google::protobuf::internal::WireFormatLite::TYPE_STRING,
+                             ::google::protobuf::internal::WireFormatLite::TYPE_BYTES> {
+  using Super_ =
+      ::google::protobuf::internal::MapEntry<::std::string, ::std::string,
+                      ::google::protobuf::internal::WireFormatLite::TYPE_STRING,
+                      ::google::protobuf::internal::WireFormatLite::TYPE_BYTES>;
+
+ public:
+  DataBlock_ParamsEntry_DoNotUse();
+  template <typename = void>
+  explicit constexpr DataBlock_ParamsEntry_DoNotUse(::google::protobuf::internal::ConstantInitialized,
+                           const ::google::protobuf::internal::ClassData* PROTOBUF_NONNULL
+                               class_data);
+  explicit DataBlock_ParamsEntry_DoNotUse(::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
+  static constexpr const void* PROTOBUF_NONNULL internal_message_globals() {
+    return &DataBlock_ParamsEntry_DoNotUse_globals_;
+  }
+
+
+  static constexpr auto InternalGenerateClassData_(
+      const ::google::protobuf::MessageLite& prototype,
+      const ::google::protobuf::internal::TcParseTableBase* PROTOBUF_NULLABLE tc_table = nullptr);
+
+ private:
+  friend class ::google::protobuf::MessageLite;
+  friend struct ::TableStruct_protocol_2eproto;
+  friend ::google::protobuf::internal::PrivateAccess;
+  friend DataBlock_ParamsEntry_DoNotUseGlobalsTypeInternal;
+
+  using ParseTableT_ =
+      ::google::protobuf::internal::TcParseTable<1, 2,
+                          0, 38,
+                          2>;
+  static constexpr ParseTableT_ InternalGenerateParseTable_(
+      const ::google::protobuf::internal::ClassData* PROTOBUF_NONNULL class_data);
+  friend class ::google::protobuf::internal::TcParser;
+  #ifndef PROTOBUF_MESSAGE_GLOBALS
+  static const ParseTableT_ _table_;
+  #endif
+
+  const ::google::protobuf::internal::ClassData* PROTOBUF_NONNULL GetClassData() const PROTOBUF_FINAL;
+  static void* PROTOBUF_NONNULL PlacementNew_(
+      const void* PROTOBUF_NONNULL, void* PROTOBUF_NONNULL mem,
+      ::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
+  static constexpr auto InternalNewImpl_();
+};
+// -------------------------------------------------------------------
+
+class  PROTOBUF_FUTURE_ADD_EARLY_WARN_UNUSED DataBlock final : public ::google::protobuf::Message
+/* @@protoc_insertion_point(class_definition:demo.DataBlock) */ {
+  using Super_ = ::google::protobuf::Message;
+
+ public:
+  inline DataBlock() : DataBlock(nullptr) {}
+  ~DataBlock() PROTOBUF_FINAL;
+
+#if defined(PROTOBUF_CUSTOM_VTABLE)
+  void operator delete(DataBlock* PROTOBUF_NONNULL msg, ::std::destroying_delete_t) {
+    SharedDtor(*msg);
+    ::google::protobuf::internal::SizedDelete(msg, sizeof(DataBlock));
+  }
+#endif
+
+  template <typename = void>
+  explicit constexpr DataBlock(::google::protobuf::internal::ConstantInitialized,
+                           const ::google::protobuf::internal::ClassData* PROTOBUF_NONNULL
+                               class_data);
+
+  inline DataBlock(const DataBlock& from) : DataBlock(nullptr, from) {}
+  inline DataBlock(DataBlock&& from) noexcept : DataBlock(nullptr, ::std::move(from)) {}
+  inline DataBlock& operator=(const DataBlock& from) {
+    CopyFrom(from);
+    return *this;
+  }
+  inline DataBlock& operator=(DataBlock&& from) noexcept {
+    if (this == &from) return *this;
+    if (::google::protobuf::internal::CanMoveWithInternalSwap(GetArena(), from.GetArena())) {
+      InternalSwap(&from);
+    } else {
+      CopyFrom(from);
+    }
+    return *this;
+  }
+
+  [[nodiscard]] inline const ::google::protobuf::UnknownFieldSet& unknown_fields() const
+      ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    return _internal_metadata_.unknown_fields<::google::protobuf::UnknownFieldSet>(::google::protobuf::UnknownFieldSet::default_instance);
+  }
+  [[nodiscard]] inline ::google::protobuf::UnknownFieldSet* PROTOBUF_NONNULL
+  mutable_unknown_fields() ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    return _internal_metadata_.mutable_unknown_fields<::google::protobuf::UnknownFieldSet>();
+  }
+
+  [[nodiscard]] static const ::google::protobuf::Descriptor* PROTOBUF_NONNULL descriptor() {
+    return GetDescriptor();
+  }
+  [[nodiscard]] static const ::google::protobuf::Descriptor* PROTOBUF_NONNULL
+  GetDescriptor() {
+    return default_instance().GetMetadata().descriptor;
+  }
+  [[nodiscard]] static const ::google::protobuf::Reflection* PROTOBUF_NONNULL GetReflection() {
+    return default_instance().GetMetadata().reflection;
+  }
+  [[nodiscard]] static const DataBlock& default_instance() {
+    return *::google::protobuf::internal::MessageGlobalsBase::ToDefaultInstance<DataBlock>(&DataBlock_globals_);
+  }
+  static constexpr int kIndexInFileMessages = 1;
+  friend void swap(DataBlock& a, DataBlock& b) { a.Swap(&b); }
+  inline void Swap(DataBlock* PROTOBUF_NONNULL other) {
+    if (other == this) return;
+    if (::google::protobuf::internal::CanUseInternalSwap(GetArena(), other->GetArena())) {
+      InternalSwap(other);
+    } else {
+      ::google::protobuf::internal::GenericSwap(this, other);
+    }
+  }
+  void UnsafeArenaSwap(DataBlock* PROTOBUF_NONNULL other) {
+    if (other == this) return;
+    ABSL_DCHECK(GetArena() == other->GetArena());
+    InternalSwap(other);
+  }
+
+  // implements Message ----------------------------------------------
+
+  [[nodiscard]] DataBlock* PROTOBUF_NONNULL
+  New(::google::protobuf::Arena* PROTOBUF_NULLABLE arena = nullptr) const {
+    return Super_::DefaultConstruct<DataBlock>(arena);
+  }
+  using Super_::CopyFrom;
+  void CopyFrom(const DataBlock& from);
+  using Super_::MergeFrom;
+  void MergeFrom(const DataBlock& from) { DataBlock::MergeImpl(*this, from); }
+
+  private:
+  static void MergeImpl(::google::protobuf::MessageLite& to_msg,
+                        const ::google::protobuf::MessageLite& from_msg);
+
+  public:
+  [[nodiscard]] bool IsInitialized() const {
+    return true;
+  }
+  ABSL_ATTRIBUTE_REINITIALIZES void Clear() PROTOBUF_FINAL;
+  #if defined(PROTOBUF_CUSTOM_VTABLE)
+  private:
+  [[nodiscard]] static ::size_t ByteSizeLong(const ::google::protobuf::MessageLite& msg);
+  [[nodiscard]] static ::uint8_t* PROTOBUF_NONNULL _InternalSerialize(
+      const ::google::protobuf::MessageLite& msg, ::uint8_t* PROTOBUF_NONNULL target,
+      ::google::protobuf::io::EpsCopyOutputStream* PROTOBUF_NONNULL stream);
+
+  public:
+  [[nodiscard]] ::size_t ByteSizeLong() const { return ByteSizeLong(*this); }
+  [[nodiscard]] ::uint8_t* PROTOBUF_NONNULL _InternalSerialize(
+      ::uint8_t* PROTOBUF_NONNULL target,
+      ::google::protobuf::io::EpsCopyOutputStream* PROTOBUF_NONNULL stream) const {
+    return _InternalSerialize(*this, target, stream);
+  }
+  #else   // PROTOBUF_CUSTOM_VTABLE
+  [[nodiscard]] ::size_t ByteSizeLong() const final;
+  [[nodiscard]] ::uint8_t* PROTOBUF_NONNULL _InternalSerialize(
+      ::uint8_t* PROTOBUF_NONNULL target,
+      ::google::protobuf::io::EpsCopyOutputStream* PROTOBUF_NONNULL stream) const final;
+  #endif  // PROTOBUF_CUSTOM_VTABLE
+  [[nodiscard]] int GetCachedSize() const {
+    return _impl_._cached_size_.Get();
+  }
+
+  private:
+  void SharedCtor(::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
+  static void SharedDtor(MessageLite& self);
+  void InternalSwap(DataBlock* PROTOBUF_NONNULL other);
+ private:
+  static ::absl::string_view FullMessageName() { return "demo.DataBlock"; }
+
+  explicit DataBlock(::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
+  DataBlock(::google::protobuf::Arena* PROTOBUF_NULLABLE arena, const DataBlock& from);
+  DataBlock(
+      ::google::protobuf::Arena* PROTOBUF_NULLABLE arena, DataBlock&& from) noexcept
+      : DataBlock(arena) {
+    *this = ::std::move(from);
+  }
+  const ::google::protobuf::internal::ClassData* PROTOBUF_NONNULL GetClassData() const PROTOBUF_FINAL;
+  static void* PROTOBUF_NONNULL PlacementNew_(
+      const void* PROTOBUF_NONNULL, void* PROTOBUF_NONNULL mem,
+      ::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
+  static constexpr auto InternalNewImpl_();
+
+ public:
+  static constexpr auto InternalGenerateClassData_(
+      const MessageLite& prototype,
+      const ::google::protobuf::internal::TcParseTableBase* PROTOBUF_NULLABLE tc_table = nullptr);
+
+  [[nodiscard]] ::google::protobuf::Metadata GetMetadata() const;
+  // nested types ----------------------------------------------------
+
+  // accessors -------------------------------------------------------
+  enum : int {
+    kErrorFieldNumber = 2,
+    kParamsFieldNumber = 1,
+  };
+  // bool error = 2;
+  void clear_error() ;
+  [[nodiscard]] bool error() const;
+  void set_error(bool value);
+
+  private:
+  bool _internal_error() const;
+  void _internal_set_error(bool value);
+
+  public:
+  // map<string, bytes> params = 1;
+  [[nodiscard]] int params_size() const;
+  private:
+  int _internal_params_size() const;
+
+  public:
+  void clear_params() ;
+  [[nodiscard]] const ::google::protobuf::Map<::std::string, ::std::string>& params() const;
+  [[nodiscard]] ::google::protobuf::Map<::std::string, ::std::string>* PROTOBUF_NONNULL mutable_params();
+
+  private:
+  const ::google::protobuf::Map<::std::string, ::std::string>& _internal_params() const;
+  ::google::protobuf::Map<::std::string, ::std::string>* PROTOBUF_NONNULL _internal_mutable_params();
+
+  public:
+  // @@protoc_insertion_point(class_scope:demo.DataBlock)
+ private:
+  class _Internal;
+  using ParseTableT_ =
+      ::google::protobuf::internal::TcParseTable<0, 2,
+                          1, 29,
+                          2>;
+  static constexpr ParseTableT_ InternalGenerateParseTable_(
+      const ::google::protobuf::internal::ClassData* PROTOBUF_NONNULL class_data);
+  friend class ::google::protobuf::internal::TcParser;
+  #ifndef PROTOBUF_MESSAGE_GLOBALS
+  static const ParseTableT_ _table_;
+  #endif
+
+  friend class ::google::protobuf::MessageLite;
+  friend class ::google::protobuf::Arena;
+  friend ::google::protobuf::internal::PrivateAccess;
+  template <typename T>
+  friend class ::google::protobuf::Arena::InternalHelper;
+  using InternalArenaConstructable_ = void;
+  using DestructorSkippable_ = void;
+  struct Impl_ {
+    inline explicit constexpr Impl_(::google::protobuf::internal::InternalVisibility visibility,
+                                    ::google::protobuf::internal::ConstantInitialized) noexcept;
+    inline explicit Impl_(
+        ::google::protobuf::internal::InternalVisibility visibility,
+        ::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
+    inline explicit Impl_(
+        ::google::protobuf::internal::InternalVisibility visibility,
+        ::google::protobuf::Arena* PROTOBUF_NULLABLE arena, const Impl_& from,
+        const DataBlock& from_msg);
+    ::google::protobuf::internal::HasBits<1> _has_bits_;
+    ::google::protobuf::internal::CachedSize _cached_size_;
+    bool error_;
+    ::google::protobuf::internal::MapField<DataBlock_ParamsEntry_DoNotUse, ::std::string, ::std::string> params_;
+    PROTOBUF_TSAN_DECLARE_MEMBER
+  };
+  union { Impl_ _impl_; };
+  friend struct ::TableStruct_protocol_2eproto;
+};
+
+// ===================================================================
+
+
+
+
+// ===================================================================
+
+
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstrict-aliasing"
+#endif  // __GNUC__
+// -------------------------------------------------------------------
+
+// -------------------------------------------------------------------
+
+// DataBlock
+
+// map<string, bytes> params = 1;
+inline int DataBlock::_internal_params_size() const {
+  return _internal_params().size();
+}
+inline int DataBlock::params_size() const {
+  return _internal_params_size();
+}
+inline void DataBlock::clear_params() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  _impl_.params_.Clear();
+  ClearHasBit(_impl_._has_bits_[0], 0x00000002U);
+}
+inline const ::google::protobuf::Map<::std::string, ::std::string>& DataBlock::_internal_params() const {
+  ::google::protobuf::internal::TSanRead(&_impl_);
+  return _impl_.params_.GetMap();
+}
+inline const ::google::protobuf::Map<::std::string, ::std::string>& DataBlock::params() const ABSL_ATTRIBUTE_LIFETIME_BOUND {
+  // @@protoc_insertion_point(field_map:demo.DataBlock.params)
+  return _internal_params();
+}
+inline ::google::protobuf::Map<::std::string, ::std::string>* PROTOBUF_NONNULL DataBlock::_internal_mutable_params() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  return _impl_.params_.MutableMap();
+}
+inline ::google::protobuf::Map<::std::string, ::std::string>* PROTOBUF_NONNULL DataBlock::mutable_params()
+    ABSL_ATTRIBUTE_LIFETIME_BOUND {
+  SetHasBit(_impl_._has_bits_[0], 0x00000002U);
+  // @@protoc_insertion_point(field_mutable_map:demo.DataBlock.params)
+  return _internal_mutable_params();
+}
+
+// bool error = 2;
+inline void DataBlock::clear_error() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  _impl_.error_ = false;
+  ClearHasBit(_impl_._has_bits_[0], 0x00000001U);
+}
+inline bool DataBlock::error() const {
+  // @@protoc_insertion_point(field_get:demo.DataBlock.error)
+  return _internal_error();
+}
+inline void DataBlock::set_error(bool value) {
+  _internal_set_error(value);
+  SetHasBit(_impl_._has_bits_[0], 0x00000001U);
+  // @@protoc_insertion_point(field_set:demo.DataBlock.error)
+}
+inline bool DataBlock::_internal_error() const {
+  ::google::protobuf::internal::TSanRead(&_impl_);
+  return _impl_.error_;
+}
+inline void DataBlock::_internal_set_error(bool value) {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  _impl_.error_ = value;
+}
+
+// -------------------------------------------------------------------
+
+// Result
+
+// bytes message = 1;
+inline void Result::clear_message() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  _impl_.message_.ClearToEmpty();
+  ClearHasBit(_impl_._has_bits_[0], 0x00000001U);
+}
+inline const ::std::string& Result::message() const
+    ABSL_ATTRIBUTE_LIFETIME_BOUND {
+  // @@protoc_insertion_point(field_get:demo.Result.message)
+  return _internal_message();
+}
+template <typename Arg_, typename... Args_>
+PROTOBUF_ALWAYS_INLINE void Result::set_message(Arg_&& arg, Args_... args) {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  SetHasBit(_impl_._has_bits_[0], 0x00000001U);
+  _impl_.message_.SetBytes(static_cast<Arg_&&>(arg), args..., GetArena());
+  // @@protoc_insertion_point(field_set:demo.Result.message)
+}
+inline ::std::string* PROTOBUF_NONNULL Result::mutable_message()
+    ABSL_ATTRIBUTE_LIFETIME_BOUND {
+  SetHasBit(_impl_._has_bits_[0], 0x00000001U);
+  ::std::string* _s = _internal_mutable_message();
+  // @@protoc_insertion_point(field_mutable:demo.Result.message)
+  return _s;
+}
+inline const ::std::string& Result::_internal_message() const {
+  ::google::protobuf::internal::TSanRead(&_impl_);
+  return _impl_.message_.Get();
+}
+inline void Result::_internal_set_message(const ::std::string& value) {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  _impl_.message_.Set(value, GetArena());
+}
+inline ::std::string* PROTOBUF_NONNULL Result::_internal_mutable_message() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  return _impl_.message_.Mutable( GetArena());
+}
+inline ::std::string* PROTOBUF_NULLABLE Result::release_message() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  // @@protoc_insertion_point(field_release:demo.Result.message)
+  if (!CheckHasBit(_impl_._has_bits_[0], 0x00000001U)) {
+    return nullptr;
+  }
+  ClearHasBit(_impl_._has_bits_[0], 0x00000001U);
+  auto* released = _impl_.message_.Release();
+  if (::google::protobuf::internal::DebugHardenForceCopyDefaultString()) {
+    _impl_.message_.Set("", GetArena());
+  }
+  return released;
+}
+inline void Result::set_allocated_message(::std::string* PROTOBUF_NULLABLE value) {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  if (value != nullptr) {
+    SetHasBit(_impl_._has_bits_[0], 0x00000001U);
+  } else {
+    ClearHasBit(_impl_._has_bits_[0], 0x00000001U);
+  }
+  _impl_.message_.SetAllocated(value, GetArena());
+  if (::google::protobuf::internal::DebugHardenForceCopyDefaultString() && _impl_.message_.IsDefault()) {
+    _impl_.message_.Set("", GetArena());
+  }
+  // @@protoc_insertion_point(field_set_allocated:demo.Result.message)
+}
+
+// bool error = 2;
+inline void Result::clear_error() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  _impl_.error_ = false;
+  ClearHasBit(_impl_._has_bits_[0], 0x00000004U);
+}
+inline bool Result::error() const {
+  // @@protoc_insertion_point(field_get:demo.Result.error)
+  return _internal_error();
+}
+inline void Result::set_error(bool value) {
+  _internal_set_error(value);
+  SetHasBit(_impl_._has_bits_[0], 0x00000004U);
+  // @@protoc_insertion_point(field_set:demo.Result.error)
+}
+inline bool Result::_internal_error() const {
+  ::google::protobuf::internal::TSanRead(&_impl_);
+  return _impl_.error_;
+}
+inline void Result::_internal_set_error(bool value) {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  _impl_.error_ = value;
+}
+
+// bool quit = 3;
+inline void Result::clear_quit() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  _impl_.quit_ = false;
+  ClearHasBit(_impl_._has_bits_[0], 0x00000008U);
+}
+inline bool Result::quit() const {
+  // @@protoc_insertion_point(field_get:demo.Result.quit)
+  return _internal_quit();
+}
+inline void Result::set_quit(bool value) {
+  _internal_set_quit(value);
+  SetHasBit(_impl_._has_bits_[0], 0x00000008U);
+  // @@protoc_insertion_point(field_set:demo.Result.quit)
+}
+inline bool Result::_internal_quit() const {
+  ::google::protobuf::internal::TSanRead(&_impl_);
+  return _impl_.quit_;
+}
+inline void Result::_internal_set_quit(bool value) {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  _impl_.quit_ = value;
+}
+
+// bytes payload = 4;
+inline void Result::clear_payload() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  _impl_.payload_.ClearToEmpty();
+  ClearHasBit(_impl_._has_bits_[0], 0x00000002U);
+}
+inline const ::std::string& Result::payload() const
+    ABSL_ATTRIBUTE_LIFETIME_BOUND {
+  // @@protoc_insertion_point(field_get:demo.Result.payload)
+  return _internal_payload();
+}
+template <typename Arg_, typename... Args_>
+PROTOBUF_ALWAYS_INLINE void Result::set_payload(Arg_&& arg, Args_... args) {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  SetHasBit(_impl_._has_bits_[0], 0x00000002U);
+  _impl_.payload_.SetBytes(static_cast<Arg_&&>(arg), args..., GetArena());
+  // @@protoc_insertion_point(field_set:demo.Result.payload)
+}
+inline ::std::string* PROTOBUF_NONNULL Result::mutable_payload()
+    ABSL_ATTRIBUTE_LIFETIME_BOUND {
+  SetHasBit(_impl_._has_bits_[0], 0x00000002U);
+  ::std::string* _s = _internal_mutable_payload();
+  // @@protoc_insertion_point(field_mutable:demo.Result.payload)
+  return _s;
+}
+inline const ::std::string& Result::_internal_payload() const {
+  ::google::protobuf::internal::TSanRead(&_impl_);
+  return _impl_.payload_.Get();
+}
+inline void Result::_internal_set_payload(const ::std::string& value) {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  _impl_.payload_.Set(value, GetArena());
+}
+inline ::std::string* PROTOBUF_NONNULL Result::_internal_mutable_payload() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  return _impl_.payload_.Mutable( GetArena());
+}
+inline ::std::string* PROTOBUF_NULLABLE Result::release_payload() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  // @@protoc_insertion_point(field_release:demo.Result.payload)
+  if (!CheckHasBit(_impl_._has_bits_[0], 0x00000002U)) {
+    return nullptr;
+  }
+  ClearHasBit(_impl_._has_bits_[0], 0x00000002U);
+  auto* released = _impl_.payload_.Release();
+  if (::google::protobuf::internal::DebugHardenForceCopyDefaultString()) {
+    _impl_.payload_.Set("", GetArena());
+  }
+  return released;
+}
+inline void Result::set_allocated_payload(::std::string* PROTOBUF_NULLABLE value) {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  if (value != nullptr) {
+    SetHasBit(_impl_._has_bits_[0], 0x00000002U);
+  } else {
+    ClearHasBit(_impl_._has_bits_[0], 0x00000002U);
+  }
+  _impl_.payload_.SetAllocated(value, GetArena());
+  if (::google::protobuf::internal::DebugHardenForceCopyDefaultString() && _impl_.payload_.IsDefault()) {
+    _impl_.payload_.Set("", GetArena());
+  }
+  // @@protoc_insertion_point(field_set_allocated:demo.Result.payload)
+}
+
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif  // __GNUC__
+
+// @@protoc_insertion_point(namespace_scope)
+}  // namespace demo
+
+
+// @@protoc_insertion_point(global_scope)
+
+#include "google/protobuf/port_undef.inc"
+// clang-format on
+
+#endif  // protocol_2eproto_2epb_2eh
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Server\Server.h
+============================================================
+﻿#pragma once
+
+class Server {
+ public:
+  static void headLoop();
+  static void printBanner();
+};
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Server\ServerHandler.h
+============================================================
+﻿#pragma once
+
+#include "Types.h"
+
+class ServerHandler {
+ public:
+  static Result ProcessRequest(const DataBlock& db);
+};
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Server\Transmitter.h
+============================================================
+﻿#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+
+#include <cstdint>
+
+#include "Protocol.h"
+
+class Transmitter {
+ public:
+  Transmitter() = default;
+  ~Transmitter();
+  Transmitter(const Transmitter&) = delete;
+  Transmitter& operator=(const Transmitter&) = delete;
+
+  // Создает слушающий сокет на порту port.
+  Result Init(std::uint16_t port);
+
+  // Принимает клиентов по одному и обслуживает их.
+  void Listener();
+
+ private:
+  void handleClient(SOCKET clientSocket);
+
+  SOCKET srv = INVALID_SOCKET;
+};
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Server\protocol.proto
+============================================================
+syntax = "proto3";
+
+package demo;
+
+message DataBlock {
+    map<string, bytes> params = 1; 
+    bool error = 2;
+}
+
+message Result {
+    bytes message = 1;
+    bool error = 2;
+    bool quit = 3;
+    bytes payload = 4; // <--- ����� ���� ��� ������ ��� ������������
+}
+

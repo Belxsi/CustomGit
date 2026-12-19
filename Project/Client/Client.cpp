@@ -1,40 +1,62 @@
-﻿
+﻿#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include "Client.h"
+
+#include <windows.h>
+#include <winsock2.h>
+
 #include <iostream>
 #include <string>
-#include "Windows.h"
+
 #include "CommandManager.h"
+#include "Logger.h"
+
 void Client::headLoop() {
-	printBanner();
-	std::cout << "Введите /help чтобы увидеть список комманд...\n";
-	std::string s;
-	while (std::getline(std::cin, s)) {
-		if (s.empty()) continue;
-		auto datablock= CommandManager::stringToDataBlock(s);
-		if (datablock.error) continue;
-		Result result= CommandManager::executorCommands(datablock);
-		if (result.error) continue;
-		if(result.message!="")
-		std::cout << result.message<<"\n";
-		if (result.quit) break;
-	}
+  printBanner();
+  std::cout << "Введите /help, чтобы увидеть список команд...\n";
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    if (line.empty()) continue;
+
+    auto datablock = CommandManager::stringToDataBlock(line);
+    if (datablock.error) {
+      std::cout << "Не удалось разобрать команду. Список команд: /help\n";
+      continue;
+    }
+
+    const Result result = CommandManager::executorCommands(datablock);
+    if (!result.message.empty()) {
+      std::cout << (result.error ? "[ошибка] " : "") << result.message << "\n";
+    }
+    if (result.quit) break;
+  }
 }
+
 void Client::printBanner() {
-	std::cout << R"(
-   _____          _                     _____ _ _   
-  / ____|        | |                   / ____(_) |  
- | |    _   _ ___| |_ ___  _ __ ___   | |  __ _| |_ 
- | |   | | | / __| __/ _ \| '_ ` _ \  | | |_ | | __|
- | |___| |_| \__ \ || (_) | | | | | | | |__| | | |_ 
-  \_____\__,_|___/\__\___/|_| |_| |_|  \_____|_|\__|
-----------------------------------------------------
-              Система контроля версий.                                                    
-)" << '\n';
+  std::cout << "CustomGit - система контроля версий\n"
+            << "----------------------------------------\n";
 }
-int main()
-{
-	setlocale(LC_ALL, "Russian");
-	SetConsoleCP(1251);
-	SetConsoleOutputCP(1251);
-	Client::headLoop();
+
+int main() {
+  SetConsoleCP(CP_UTF8);
+  SetConsoleOutputCP(CP_UTF8);
+  // Пользователь видит только ответы программы, лог идет в файл и журнал
+  // Windows.
+  logger::Init("client.log", logger::Level::kOff);
+  logger::EnableEventLog("CustomGitClient");
+
+  WSADATA wsa;
+  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+    std::cerr << "Ошибка инициализации WinSock!\n";
+    logger::Error("WSAStartup не выполнен");
+    return 1;
+  }
+
+  logger::Info("Клиент запущен");
+  Client::headLoop();
+  logger::Info("Клиент завершен");
+
+  WSACleanup();
+  return 0;
 }

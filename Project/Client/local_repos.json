@@ -1,0 +1,19 @@
+{
+    "clones": [
+        {
+            "alias": "Test",
+            "path": "C:\\Users\\Belxsi\\Documents\\Testim\\T1",
+            "remote": "Test"
+        },
+        {
+            "alias": "Test_1",
+            "path": "C:\\Users\\Belxsi\\Documents\\Testim\\T2",
+            "remote": "Test"
+        },
+        {
+            "alias": "Test2",
+            "path": "C:\\Users\\Belxsi\\Documents\\Testim\\T3",
+            "remote": "Test2"
+        }
+    ]
+}

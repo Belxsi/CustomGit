@@ -1,0 +1,641 @@
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Common\Encoding.cpp
+============================================================
+﻿#include "Encoding.h"
+
+#include <windows.h>
+
+namespace {
+
+std::string Convert(const std::string& str, UINT from, UINT to) {
+  if (str.empty()) return str;
+  const int size = static_cast<int>(str.size());
+  const int wide_size =
+      MultiByteToWideChar(from, 0, str.data(), size, nullptr, 0);
+  std::wstring wide(wide_size, L'\0');
+  MultiByteToWideChar(from, 0, str.data(), size, wide.data(), wide_size);
+
+  const int out_size = WideCharToMultiByte(to, 0, wide.data(), wide_size,
+                                           nullptr, 0, nullptr, nullptr);
+  std::string out(out_size, '\0');
+  WideCharToMultiByte(to, 0, wide.data(), wide_size, out.data(), out_size,
+                      nullptr, nullptr);
+  return out;
+}
+
+}  // namespace
+
+std::string CP1251ToUTF8(const std::string& str) {
+  return Convert(str, 1251, CP_UTF8);
+}
+
+std::string UTF8ToCP1251(const std::string& str) {
+  return Convert(str, CP_UTF8, 1251);
+}
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Common\FileUtils.cpp
+============================================================
+﻿#include "FileUtils.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
+#include "Logger.h"
+
+namespace fs = std::filesystem;
+
+namespace {
+
+struct Entry {
+  fs::path path;
+  std::string_view data;
+};
+
+template <typename T>
+void AppendNumber(T value, std::string* out) {
+  out->append(reinterpret_cast<const char*>(&value), sizeof(value));
+}
+
+std::string_view ReadBytes(std::string_view payload, std::uint64_t size,
+                           std::size_t* offset) {
+  if (size > payload.size() - *offset) {
+    throw std::runtime_error("Поврежденный пакет файлов");
+  }
+  const std::string_view result =
+      payload.substr(*offset, static_cast<std::size_t>(size));
+  *offset += static_cast<std::size_t>(size);
+  return result;
+}
+
+template <typename T>
+T ReadNumber(std::string_view payload, std::size_t* offset) {
+  T value{};
+  std::memcpy(&value, ReadBytes(payload, sizeof(T), offset).data(), sizeof(T));
+  return value;
+}
+
+// Запрещает пути, ведущие за пределы папки назначения.
+bool IsSafeRelativePath(const fs::path& path) {
+  if (path.empty() || path.has_root_path()) return false;
+  for (const fs::path& part : path) {
+    if (part == "..") return false;
+  }
+  return true;
+}
+
+std::vector<Entry> ParsePayload(std::string_view payload) {
+  std::vector<Entry> entries;
+  std::size_t offset = 0;
+  while (offset < payload.size()) {
+    const auto path_size = ReadNumber<std::uint32_t>(payload, &offset);
+    const fs::path path(std::string(ReadBytes(payload, path_size, &offset)));
+    if (!IsSafeRelativePath(path)) {
+      throw std::runtime_error("Недопустимый путь в пакете файлов");
+    }
+    const auto file_size = ReadNumber<std::uint64_t>(payload, &offset);
+    entries.push_back({path, ReadBytes(payload, file_size, &offset)});
+  }
+  return entries;
+}
+
+}  // namespace
+
+std::string FileUtils::PackDirectory(const std::string& folder_path) {
+  std::string payload;
+  int file_count = 0;
+  for (const auto& entry : fs::recursive_directory_iterator(folder_path)) {
+    if (!entry.is_regular_file()) continue;
+
+    const std::string relative_path =
+        fs::relative(entry.path(), folder_path).string();
+    std::ifstream file(entry.path(), std::ios::binary);
+    if (!file) {
+      throw std::runtime_error("Не удалось прочитать файл: " + relative_path);
+    }
+    const std::string content{std::istreambuf_iterator<char>(file),
+                              std::istreambuf_iterator<char>()};
+
+    AppendNumber(static_cast<std::uint32_t>(relative_path.size()), &payload);
+    payload += relative_path;
+    AppendNumber(static_cast<std::uint64_t>(content.size()), &payload);
+    payload += content;
+    ++file_count;
+  }
+  logger::Info("Упаковано файлов: " + std::to_string(file_count) +
+               ", байт: " + std::to_string(payload.size()));
+  return payload;
+}
+
+int FileUtils::UnpackDirectory(const std::string& payload,
+                               const std::string& dest_path) {
+  const std::vector<Entry> entries = ParsePayload(payload);
+  fs::create_directories(dest_path);
+
+  for (const Entry& entry : entries) {
+    const fs::path full_path = fs::path(dest_path) / entry.path;
+    fs::create_directories(full_path.parent_path());
+
+    std::ofstream file(full_path, std::ios::binary);
+    file.write(entry.data.data(),
+               static_cast<std::streamsize>(entry.data.size()));
+    file.close();
+    if (!file) {
+      throw std::runtime_error("Не удалось записать файл: " +
+                               entry.path.string());
+    }
+  }
+  logger::Info("Распаковано файлов: " + std::to_string(entries.size()) + " в " +
+               dest_path);
+  return static_cast<int>(entries.size());
+}
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Common\Logger.cpp
+============================================================
+﻿#include "Logger.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include <cstdio>
+#include <ctime>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+
+#pragma comment(lib, "ws2_32.lib")
+
+namespace logger {
+namespace {
+
+constexpr int kFacilityUser = 1;
+
+std::mutex log_mutex;
+std::ofstream log_file;
+Level console_min_level = Level::kInfo;
+SOCKET syslog_socket = INVALID_SOCKET;
+sockaddr_in syslog_address{};
+std::string syslog_tag;
+HANDLE event_log = nullptr;
+
+std::tm LocalTime() {
+  const std::time_t now = std::time(nullptr);
+  std::tm local{};
+  localtime_s(&local, &now);
+  return local;
+}
+
+const char* LevelName(Level level) {
+  switch (level) {
+    case Level::kInfo:
+      return "INFO";
+    case Level::kWarning:
+      return "WARN";
+    case Level::kError:
+      return "ERROR";
+    case Level::kOff:
+      break;
+  }
+  return "?";
+}
+
+// Коды severity из стандарта syslog.
+int Severity(Level level) {
+  switch (level) {
+    case Level::kError:
+      return 3;
+    case Level::kWarning:
+      return 4;
+    default:
+      return 6;
+  }
+}
+
+void SendToSyslog(Level level, const std::tm& time,
+                  const std::string& message) {
+  // Названия месяцев задаются вручную: setlocale сделал бы их русскими.
+  static const char* const kMonths[] = {"Jan", "Feb", "Mar", "Apr",
+                                        "May", "Jun", "Jul", "Aug",
+                                        "Sep", "Oct", "Nov", "Dec"};
+  char header[64];
+  std::snprintf(header, sizeof(header), "<%d>%s %2d %02d:%02d:%02d ",
+                kFacilityUser * 8 + Severity(level), kMonths[time.tm_mon],
+                time.tm_mday, time.tm_hour, time.tm_min, time.tm_sec);
+  char host[256] = "localhost";
+  gethostname(host, sizeof(host) - 1);
+  const std::string packet =
+      header + std::string(host) + " " + syslog_tag + ": " + message;
+  // Ошибки отправки игнорируются: лог не должен ронять программу.
+  sendto(syslog_socket, packet.data(), static_cast<int>(packet.size()), 0,
+         reinterpret_cast<const sockaddr*>(&syslog_address),
+         sizeof(syslog_address));
+}
+
+// Журнал событий принимает UTF-16, а весь текст в программе - UTF-8.
+std::wstring ToWide(const std::string& text) {
+  if (text.empty()) return {};
+  const int size = static_cast<int>(text.size());
+  const int wide_size =
+      MultiByteToWideChar(CP_UTF8, 0, text.data(), size, nullptr, 0);
+  std::wstring wide(wide_size, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, text.data(), size, wide.data(), wide_size);
+  return wide;
+}
+
+void SendToEventLog(Level level, const std::string& message) {
+  WORD type = EVENTLOG_INFORMATION_TYPE;
+  if (level == Level::kWarning) type = EVENTLOG_WARNING_TYPE;
+  if (level == Level::kError) type = EVENTLOG_ERROR_TYPE;
+  const std::wstring wide = ToWide(message);
+  const wchar_t* text = wide.c_str();
+  ReportEventW(event_log, type, 0, 1, nullptr, 1, 0, &text, nullptr);
+}
+
+void Write(Level level, const std::string& message) {
+  const std::lock_guard<std::mutex> lock(log_mutex);
+  const std::tm time = LocalTime();
+  char stamp[32];
+  std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &time);
+  const std::string line =
+      std::string(stamp) + " [" + LevelName(level) + "] " + message;
+
+  if (level >= console_min_level) std::cerr << line << '\n';
+  if (log_file.is_open()) log_file << line << std::endl;
+  if (syslog_socket != INVALID_SOCKET) SendToSyslog(level, time, message);
+  if (event_log != nullptr) SendToEventLog(level, message);
+}
+
+}  // namespace
+
+void Init(const std::string& file_path, Level console_level) {
+  bool opened = false;
+  {
+    const std::lock_guard<std::mutex> lock(log_mutex);
+    console_min_level = console_level;
+    log_file.open(file_path, std::ios::app);
+    opened = log_file.is_open();
+  }
+  if (!opened) Warning("Не удалось открыть файл лога: " + file_path);
+}
+
+void EnableEventLog(const std::string& source) {
+  bool enabled = false;
+  {
+    const std::lock_guard<std::mutex> lock(log_mutex);
+    event_log = RegisterEventSourceA(nullptr, source.c_str());
+    enabled = event_log != nullptr;
+  }
+  if (!enabled) Warning("Не удалось открыть журнал событий Windows");
+}
+
+void EnableSyslog(const std::string& tag, const std::string& host,
+                  std::uint16_t port) {
+  bool enabled = false;
+  {
+    const std::lock_guard<std::mutex> lock(log_mutex);
+    WSADATA wsa;
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0 &&
+        inet_pton(AF_INET, host.c_str(), &address.sin_addr) == 1) {
+      syslog_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+      syslog_address = address;
+      syslog_tag = tag;
+      enabled = syslog_socket != INVALID_SOCKET;
+    }
+  }
+  if (!enabled) Warning("Не удалось включить syslog: " + host);
+}
+
+void Info(const std::string& message) { Write(Level::kInfo, message); }
+void Warning(const std::string& message) { Write(Level::kWarning, message); }
+void Error(const std::string& message) { Write(Level::kError, message); }
+
+}  // namespace logger
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Common\Network.cpp
+============================================================
+﻿#include "Network.h"
+
+#include <cstddef>
+
+#include "Logger.h"
+
+#pragma comment(lib, "ws2_32.lib")
+
+namespace network {
+namespace {
+
+// send/recv могут передать меньше, чем просили, поэтому нужны циклы.
+bool SendAll(SOCKET sock, const char* data, std::size_t size) {
+  std::size_t sent = 0;
+  while (sent < size) {
+    const int n = send(sock, data + sent, static_cast<int>(size - sent), 0);
+    if (n <= 0) {
+      logger::Error("send: код ошибки " + std::to_string(WSAGetLastError()));
+      return false;
+    }
+    sent += static_cast<std::size_t>(n);
+  }
+  return true;
+}
+
+bool RecvAll(SOCKET sock, char* data, std::size_t size) {
+  std::size_t received = 0;
+  while (received < size) {
+    const int n =
+        recv(sock, data + received, static_cast<int>(size - received), 0);
+    if (n == 0) return false;  // Собеседник закрыл соединение.
+    if (n < 0) {
+      logger::Error("recv: код ошибки " + std::to_string(WSAGetLastError()));
+      return false;
+    }
+    received += static_cast<std::size_t>(n);
+  }
+  return true;
+}
+
+}  // namespace
+
+bool SendFrame(SOCKET sock, const std::string& data) {
+  if (data.size() > kMaxFrameSize) {
+    logger::Error("Сообщение больше лимита 100 МБ: " +
+                  std::to_string(data.size()) + " байт");
+    return false;
+  }
+  const std::uint32_t size = htonl(static_cast<std::uint32_t>(data.size()));
+  if (!SendAll(sock, reinterpret_cast<const char*>(&size), sizeof(size)) ||
+      !SendAll(sock, data.data(), data.size())) {
+    return false;
+  }
+  logger::Info("Отправлено байт: " + std::to_string(data.size()));
+  return true;
+}
+
+bool RecvFrame(SOCKET sock, std::string* data) {
+  std::uint32_t size = 0;
+  if (!RecvAll(sock, reinterpret_cast<char*>(&size), sizeof(size))) {
+    return false;
+  }
+  size = ntohl(size);
+  if (size > kMaxFrameSize) {
+    logger::Error("Входящее сообщение больше лимита: " + std::to_string(size) +
+                  " байт");
+    return false;
+  }
+  data->resize(size);
+  if (!RecvAll(sock, data->data(), size)) {
+    logger::Warning("Сообщение получено не полностью");
+    return false;
+  }
+  logger::Info("Получено байт: " + std::to_string(size));
+  return true;
+}
+
+}  // namespace network
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Common\Protocol.cpp
+============================================================
+﻿#include "Protocol.h"
+
+#include <stdexcept>
+#include <string>
+
+#include "Logger.h"
+#include "protocol.pb.h"
+
+std::string Protocol::serialize(const DataBlock& db) {
+  demo::DataBlock pb;
+  for (const auto& [key, value] : db.m_params) {
+    (*pb.mutable_params())[key] = value;
+  }
+  pb.set_error(db.error);
+
+  std::string out;
+  if (!pb.SerializeToString(&out)) {
+    logger::Error("Не удалось сериализовать DataBlock");
+    throw std::runtime_error("Ошибка сериализации DataBlock");
+  }
+  return out;
+}
+
+DataBlock Protocol::deserializeDataBlock(const std::string& data) {
+  demo::DataBlock pb;
+  if (!pb.ParseFromString(data)) {
+    logger::Error("Не удалось разобрать DataBlock, байт: " +
+                  std::to_string(data.size()));
+    throw std::runtime_error("Ошибка разбора DataBlock");
+  }
+
+  DataBlock db;
+  for (const auto& [key, value] : pb.params()) {
+    db.m_params[key] = value;
+  }
+  db.error = pb.error();
+  return db;
+}
+
+std::string Protocol::serialize(const Result& result) {
+  demo::Result pb;
+  pb.set_message(result.message);
+  pb.set_error(result.error);
+  pb.set_quit(result.quit);
+  pb.set_payload(result.payload);
+
+  std::string out;
+  if (!pb.SerializeToString(&out)) {
+    logger::Error("Не удалось сериализовать Result");
+    throw std::runtime_error("Ошибка сериализации Result");
+  }
+  return out;
+}
+
+Result Protocol::deserializeResult(const std::string& data) {
+  demo::Result pb;
+  if (!pb.ParseFromString(data)) {
+    logger::Error("Не удалось разобрать Result, байт: " +
+                  std::to_string(data.size()));
+    throw std::runtime_error("Ошибка разбора Result");
+  }
+
+  Result result;
+  result.message = pb.message();
+  result.error = pb.error();
+  result.quit = pb.quit();
+  result.payload = pb.payload();
+  return result;
+}
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Common\Encoding.h
+============================================================
+﻿#pragma once
+
+#include <string>
+
+// Консоль работает в CP1251, JSON-файлы хранятся в UTF-8.
+std::string CP1251ToUTF8(const std::string& str);
+std::string UTF8ToCP1251(const std::string& str);
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Common\FileUtils.h
+============================================================
+﻿#pragma once
+
+#include <string>
+
+// Упаковка папки в байтовую строку и обратно.
+// Формат записи: u32 длина пути, путь, u64 размер файла, содержимое.
+class FileUtils {
+ public:
+  // Бросает std::runtime_error, если файл не читается.
+  static std::string PackDirectory(const std::string& folder_path);
+
+  // Возвращает число файлов. Бросает std::runtime_error на поврежденных данных,
+  // при этом до проверки всего пакета на диск ничего не пишется.
+  static int UnpackDirectory(const std::string& payload,
+                             const std::string& dest_path);
+};
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Common\Logger.h
+============================================================
+﻿#pragma once
+
+#include <cstdint>
+#include <string>
+
+// Потокобезопасный логгер: консоль (stderr), файл,
+// журнал событий Windows и syslog.
+namespace logger {
+
+enum class Level { kInfo, kWarning, kError, kOff };
+
+// Открывает файл лога на дозапись. В консоль попадают сообщения не ниже
+// console_level (kOff - ничего), в остальные приемники - все.
+void Init(const std::string& file_path, Level console_level = Level::kInfo);
+
+// Включает запись в журнал событий Windows (раздел "Приложение").
+void EnableEventLog(const std::string& source);
+
+// Включает отправку на syslog-сервер по UDP (формат RFC 3164).
+void EnableSyslog(const std::string& tag, const std::string& host = "127.0.0.1",
+                  std::uint16_t port = 514);
+
+void Info(const std::string& message);
+void Warning(const std::string& message);
+void Error(const std::string& message);
+
+}  // namespace logger
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Common\Network.h
+============================================================
+﻿#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+
+#include <cstdint>
+#include <string>
+
+// Обмен сообщениями: 4 байта длины (big-endian) + тело.
+namespace network {
+
+inline constexpr std::uint32_t kMaxFrameSize = 100 * 1024 * 1024;
+
+bool SendFrame(SOCKET sock, const std::string& data);
+
+// false означает, что соединение закрыто или произошла ошибка.
+bool RecvFrame(SOCKET sock, std::string* data);
+
+}  // namespace network
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Common\Protocol.h
+============================================================
+﻿#pragma once
+
+#include <string>
+
+#include "Types.h"
+
+// Перевод структур в Protobuf и обратно. Бросает std::runtime_error.
+class Protocol {
+ public:
+  static std::string serialize(const DataBlock& db);
+  static std::string serialize(const Result& result);
+  static DataBlock deserializeDataBlock(const std::string& data);
+  static Result deserializeResult(const std::string& data);
+};
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Common\Types.h
+============================================================
+﻿#pragma once
+
+#include <map>
+#include <string>
+
+// Разобранная команда: "/" - имя команды, "-ключ" - значения аргументов.
+struct DataBlock {
+  std::map<std::string, std::string> m_params;
+  bool error = false;
+};
+
+// Ответ на команду.
+struct Result {
+  std::string message;
+  bool error = false;
+  bool quit = false;
+  std::string payload;
+};
+
+
+============================================================
+FILE: A:\Kursovoy Project\CustomGit\Project\Common\protocol.proto
+============================================================
+syntax = "proto3";
+
+package demo;
+
+message DataBlock {
+  map<string, bytes> params = 1;
+  bool error = 2;
+}
+
+message Result {
+  bytes message = 1;
+  bool error = 2;
+  bool quit = 3;
+  bytes payload = 4;  // Файлы при clone и rollback.
+}
+
+
