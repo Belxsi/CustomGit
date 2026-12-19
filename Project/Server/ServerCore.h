@@ -1,5 +1,4 @@
 #pragma once
-
 #include "ServerStructures.h"
 #include <mutex>
 #include <syslog.h>
